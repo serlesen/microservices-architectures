@@ -45,6 +45,36 @@ class PaymentServiceTest {
     }
 
     @Test
+    void charge_shouldSavePaymentAndConfirmOrder() {
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+        when(paymentRepository.save(any())).thenReturn(payment);
+        when(orderRepository.save(any())).thenReturn(order);
+
+        paymentService.charge(1L, new BigDecimal("1999.98"), "CREDIT_CARD");
+
+        assertThat(order.getStatus()).isEqualTo(Order.Status.CONFIRMED);
+        verify(paymentRepository).save(any());
+        verify(orderRepository).save(order);
+    }
+
+    @Test
+    void charge_whenPaymentMethodIsFail_shouldThrow() {
+        assertThatThrownBy(() -> paymentService.charge(1L, new BigDecimal("1999.98"), "FAIL"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Payment declined");
+        verify(paymentRepository, never()).save(any());
+    }
+
+    @Test
+    void charge_whenOrderNotFound_shouldThrow() {
+        when(orderRepository.findById(99L)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> paymentService.charge(99L, new BigDecimal("100"), "CREDIT_CARD"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Order not found");
+    }
+
+    @Test
     void create_shouldSavePaymentAndConfirmOrder() {
         CreatePaymentRequest request = new CreatePaymentRequest(1L, "CREDIT_CARD");
         when(orderRepository.findById(1L)).thenReturn(Optional.of(order));

@@ -23,6 +23,18 @@ public class PaymentService {
         this.orderRepository = orderRepository;
     }
 
+    public void charge(Long orderId, java.math.BigDecimal amount, String paymentMethod) {
+        if ("FAIL".equalsIgnoreCase(paymentMethod)) {
+            throw new IllegalStateException("Payment declined for order: " + orderId);
+        }
+        Order order = orderRepository.findById(orderId)
+                .orElseThrow(() -> new IllegalArgumentException("Order not found: " + orderId));
+        Payment payment = new Payment(null, order.getId(), amount, Payment.Status.COMPLETED, paymentMethod, java.time.LocalDateTime.now());
+        paymentRepository.save(payment);
+        order.setStatus(Order.Status.CONFIRMED);
+        orderRepository.save(order);
+    }
+
     public PaymentDTO create(CreatePaymentRequest request) {
         Order order = orderRepository.findById(request.orderId())
                 .orElseThrow(() -> new IllegalArgumentException("Order not found: " + request.orderId()));

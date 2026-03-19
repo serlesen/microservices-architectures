@@ -4,11 +4,14 @@ import java.math.BigDecimal;
 
 public class Product {
 
+    public enum InventoryStatus { AVAILABLE, LOCKED_BY_SAGA }
+
     private Long id;
     private String name;
     private String description;
     private BigDecimal price;
     private Integer stock;
+    private InventoryStatus inventoryStatus = InventoryStatus.AVAILABLE;
 
     public Product() {}
 
@@ -34,4 +37,7 @@ public class Product {
 
     public Integer getStock() { return stock; }
     public void setStock(Integer stock) { this.stock = stock; }
+
+    public InventoryStatus getInventoryStatus() { return inventoryStatus; }
+    public void setInventoryStatus(InventoryStatus inventoryStatus) { this.inventoryStatus = inventoryStatus; }
 }

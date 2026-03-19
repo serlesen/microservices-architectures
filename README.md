@@ -16,9 +16,12 @@ A Spring Boot REST API demonstrating a layered microservices-style architecture 
 src/main/java/com/sergio/microservices/backend/
 │
 ├── entities/               Plain Java domain objects
-│   ├── Product.java          id, name, description, price, stock
+│   ├── Product.java          id, name, description, price, stock, inventoryStatus
 │   ├── Order.java            id, productId, quantity, totalPrice, status, createdAt
-│   └── Payment.java          id, orderId, amount, status, paymentMethod, createdAt
+│   ├── Payment.java          id, orderId, amount, status, paymentMethod, createdAt
+│   ├── OrderSagaState.java   sagaId, orderId, status (SagaStatus), lastError
+│   ├── SagaStatus.java       STARTED → INVENTORY_RESERVED → PAYMENT_COMPLETED → ORDER_COMPLETED | COMPENSATED
+│   └── ShippingTask.java     sagaId, orderId, attempt (retry context)
 │
 ├── dtos/                   Data Transfer Objects (Java records)
 │   ├── ProductDTO.java
@@ -26,23 +29,31 @@ src/main/java/com/sergio/microservices/backend/
 │   ├── PaymentDTO.java
 │   ├── CreateProductRequest.java
 │   ├── CreateOrderRequest.java
-│   └── CreatePaymentRequest.java
+│   ├── CreatePaymentRequest.java
+│   ├── PlaceOrderRequest.java  productId, quantity, amount, paymentMethod
+│   └── SagaStateDTO.java       sagaId, orderId, status, lastError
 │
 ├── repositories/           In-memory persistence (ConcurrentHashMap + AtomicLong)
-│   ├── Repository.java       Generic interface: save, findById, findAll, deleteById
+│   ├── Repository.java           Generic interface: save, findById, findAll, deleteById
 │   ├── ProductRepository.java
 │   ├── OrderRepository.java
-│   └── PaymentRepository.java
+│   ├── PaymentRepository.java
+│   └── OrderSagaStateRepository.java
 │
 ├── services/               Business logic
 │   ├── ProductService.java
-│   ├── OrderService.java     Validates stock, deducts on order creation
-│   └── PaymentService.java   Confirms the order after payment
+│   ├── OrderService.java         Validates stock, deducts on order creation
+│   ├── PaymentService.java       Confirms the order after payment; charge() for saga
+│   ├── InventoryService.java     reserve() / release() / confirm() with Semantic Lock
+│   ├── ShippingService.java      schedule() + background retry processor
+│   ├── RetryQueue.java           In-memory LinkedBlockingQueue for shipping retries
+│   └── OrderSagaOrchestrator.java  State-machine saga: Compensatable → Pivot → Retriable
 │
 ├── controllers/            REST controllers
 │   ├── ProductController.java
 │   ├── OrderController.java
-│   └── PaymentController.java
+│   ├── PaymentController.java
+│   └── SagaController.java    POST /api/sagas/orders · GET /api/sagas · GET /api/sagas/{id}
 │
 └── BackendApplication.java
 
@@ -50,11 +61,14 @@ src/test/java/com/sergio/microservices/backend/
 ├── services/
 │   ├── ProductServiceTest.java
 │   ├── OrderServiceTest.java
-│   └── PaymentServiceTest.java
+│   ├── PaymentServiceTest.java
+│   ├── InventoryServiceTest.java
+│   └── OrderSagaOrchestratorTest.java
 └── controllers/
     ├── ProductControllerTest.java
     ├── OrderControllerTest.java
-    └── PaymentControllerTest.java
+    ├── PaymentControllerTest.java
+    └── SagaControllerTest.java
 ```
 
 ## Business Rules
@@ -160,19 +174,22 @@ curl -X POST http://localhost:8080/api/payments \
 
 **Service tests** use pure unit testing with Mockito (`@ExtendWith(MockitoExtension.class)`), mocking the repository layer:
 
-| Test class          | Scenarios covered                                                              |
-|---------------------|--------------------------------------------------------------------------------|
-| `ProductServiceTest` | Create, findById (found/not found), findAll, update (found/not found), delete |
-| `OrderServiceTest`   | Create with stock deduction, product not found, insufficient stock, status update, delete |
-| `PaymentServiceTest` | Create with order confirmation, order not found, findById, findAll, delete    |
+| Test class                    | Scenarios covered                                                                            |
+|-------------------------------|----------------------------------------------------------------------------------------------|
+| `ProductServiceTest`          | Create, findById (found/not found), findAll, update (found/not found), delete               |
+| `OrderServiceTest`            | Create with stock deduction, product not found, insufficient stock, status update, delete   |
+| `PaymentServiceTest`          | `charge()` happy path / FAIL method / order not found; `create()`, findById, findAll, delete |
+| `InventoryServiceTest`        | reserve (happy / already locked / insufficient stock / not found), release, confirm         |
+| `OrderSagaOrchestratorTest`   | Happy path, payment failure → compensation, inventory failure, shipping failure → retry     |
 
 **Controller tests** use `@WebMvcTest` with `MockMvc`, mocking the service layer:
 
-| Test class             | Scenarios covered                                          |
-|------------------------|------------------------------------------------------------|
-| `ProductControllerTest` | All endpoints — 201, 200, 204, 404 responses             |
-| `OrderControllerTest`   | All endpoints — including 400 on invalid order, PATCH status |
-| `PaymentControllerTest` | All endpoints — including 400 on invalid payment         |
+| Test class             | Scenarios covered                                                              |
+|------------------------|--------------------------------------------------------------------------------|
+| `ProductControllerTest` | All endpoints — 201, 200, 204, 404 responses                                 |
+| `OrderControllerTest`   | All endpoints — including 400 on invalid order, PATCH status                 |
+| `PaymentControllerTest` | All endpoints — including 400 on invalid payment                             |
+| `SagaControllerTest`    | POST (completed + compensated), GET list, GET by ID (found/not found)        |
 
 
 ---
@@ -277,6 +294,123 @@ curl -X POST http://localhost:8080/api/orders \
 | `aws.endpoint-override` | `http://localhost:4566` | Set to blank for real AWS |
 | `aws.eventbridge.bus-name` | `orders-bus` | EventBridge custom bus name |
 | `aws.sqs.payment-queue-url` | LocalStack URL | SQS queue URL for the consumer |
+
+
+## Episode 2 - Saga Pattern
+
+[Youtube video](https://youtu.be/_AuciupqGjk)
+
+A **Saga** is a pattern for managing distributed transactions across services when a global ACID transaction is not possible. Instead of a single atomic commit, a Saga is a sequence of local transactions — each with a defined **compensating transaction** to undo it if something fails downstream.
+
+This episode implements the **Orchestrator-based Saga** using an explicit state machine. One central class (`OrderSagaOrchestrator`) owns the entire flow and decides what to do at each step.
+
+### The three transaction types
+
+A Saga flow is divided into three categories of transactions, ordered around a **Pivot Point**:
+
+| Type | Definition | Example |
+|---|---|---|
+| **Compensatable** | Can be undone if a later step fails | Reserve inventory |
+| **Pivot** | Point of No Return — once this succeeds, the saga must complete forward | Charge payment |
+| **Retriable** | Comes after the Pivot — cannot fail permanently, must be retried until success | Schedule shipping |
+
+The rule is simple: if something fails **before or at** the Pivot, run compensating transactions to undo everything. If something fails **after** the Pivot, never undo — retry until it succeeds.
+
+### Saga state machine
+
+```
+POST /api/sagas/orders
+        │
+        ▼
+ OrderSagaOrchestrator
+        │
+        │──── [STARTED]
+        │
+        ├─ 1. InventoryService.reserve()    ← COMPENSATABLE
+        │      Sets product status to LOCKED_BY_SAGA (Semantic Lock)
+        │      Deducts stock
+        │
+        │──── [INVENTORY_RESERVED]
+        │
+        ├─ 2. PaymentService.charge()       ← PIVOT (Point of No Return)
+        │
+        │──── [PAYMENT_COMPLETED]
+        │
+        ├─ 3. ShippingService.schedule()    ← RETRIABLE
+        │      InventoryService.confirm()   (unlocks LOCKED_BY_SAGA)
+        │
+        │──── [ORDER_COMPLETED]
+        │
+        └─ On failure:
+              if status == INVENTORY_RESERVED  →  release inventory  →  [COMPENSATED]
+              if status == PAYMENT_COMPLETED   →  enqueue retry       →  (no refund)
+              else                             →                          [INVENTORY_FAILED]
+```
+
+### Key concepts implemented
+
+**Compensating transactions** — `InventoryService.release()` is the explicit undo for `reserve()`. It restores the stock count and removes the semantic lock. It is only triggered when the failure happens before (or at) the Pivot.
+
+**Semantic Lock** — Instead of simply decrementing stock, `reserve()` marks the product as `LOCKED_BY_SAGA`. Any other process that tries to reserve the same product will see the lock and fail fast rather than operating on dirty data. This is how Sagas compensate for the lack of database-level isolation (Sagas are **ACD**, not **ACID** — they sacrifice the **I**).
+
+**Pivot point** — `PaymentService.charge()` is the point of no return. Once a payment is settled, it cannot be rolled back through the saga. If shipping fails after a successful payment, the saga does **not** issue a refund — it retries.
+
+**Retriable transactions** — `ShippingService` failures after the Pivot are enqueued in `RetryQueue` and processed by a background thread. The shipping step is retried up to 3 times and the saga state is updated to `ORDER_COMPLETED` on success.
+
+**Durable saga state** — `OrderSagaState` is persisted (in-memory here, database in production) after every step. If the process crashes mid-saga, the state survives and a recovery job can resume from the last known status.
+
+### Trigger a saga
+
+```bash
+# 1. Create a product first
+curl -X POST http://localhost:8080/api/products \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Laptop","description":"A powerful laptop","price":999.99,"stock":10}'
+
+# 2. Place an order via the saga (happy path)
+curl -X POST http://localhost:8080/api/sagas/orders \
+  -H "Content-Type: application/json" \
+  -d '{"productId":1,"quantity":2,"amount":1999.98,"paymentMethod":"CREDIT_CARD"}'
+
+# 3. Simulate a payment failure (inventory will be automatically released)
+curl -X POST http://localhost:8080/api/sagas/orders \
+  -H "Content-Type: application/json" \
+  -d '{"productId":1,"quantity":2,"amount":1999.98,"paymentMethod":"FAIL"}'
+
+# 4. Inspect saga states
+curl http://localhost:8080/api/sagas
+curl http://localhost:8080/api/sagas/{sagaId}
+```
+
+### Saga API — `/api/sagas`
+
+| Method | Path | Description | Body |
+|---|---|---|---|
+| POST | `/api/sagas/orders` | Execute a new order saga | `PlaceOrderRequest` |
+| GET | `/api/sagas` | List all saga states | — |
+| GET | `/api/sagas/{sagaId}` | Get a saga state by ID | — |
+
+**PlaceOrderRequest**
+```json
+{
+  "productId": 1,
+  "quantity": 2,
+  "amount": 1999.98,
+  "paymentMethod": "CREDIT_CARD"
+}
+```
+
+**Response (SagaStateDTO)**
+```json
+{
+  "sagaId": "a1b2c3d4-...",
+  "orderId": 1,
+  "status": "ORDER_COMPLETED",
+  "lastError": null
+}
+```
+
+Possible `status` values: `STARTED`, `INVENTORY_RESERVED`, `PAYMENT_COMPLETED`, `ORDER_COMPLETED`, `INVENTORY_FAILED`, `COMPENSATED`.
 
 ## Author
 

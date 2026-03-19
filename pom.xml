@@ -29,40 +29,10 @@
 	<properties>
 		<java.version>21</java.version>
 	</properties>
-	<dependencyManagement>
-		<dependencies>
-			<dependency>
-				<groupId>software.amazon.awssdk</groupId>
-				<artifactId>bom</artifactId>
-				<version>2.29.52</version>
-				<type>pom</type>
-				<scope>import</scope>
-			</dependency>
-		</dependencies>
-	</dependencyManagement>
-
 	<dependencies>
 		<dependency>
 			<groupId>org.springframework.boot</groupId>
 			<artifactId>spring-boot-starter-webmvc</artifactId>
-		</dependency>
-
-		<!-- AWS SDK v2: EventBridge (producer) -->
-		<dependency>
-			<groupId>software.amazon.awssdk</groupId>
-			<artifactId>eventbridge</artifactId>
-		</dependency>
-
-		<!-- AWS SDK v2: SQS (consumer) -->
-		<dependency>
-			<groupId>software.amazon.awssdk</groupId>
-			<artifactId>sqs</artifactId>
-		</dependency>
-
-		<!-- Sync HTTP client for AWS SDK (no Netty needed) -->
-		<dependency>
-			<groupId>software.amazon.awssdk</groupId>
-			<artifactId>url-connection-client</artifactId>
 		</dependency>
 
 		<!-- Jackson: Java time types (Instant, LocalDateTime) serialization -->

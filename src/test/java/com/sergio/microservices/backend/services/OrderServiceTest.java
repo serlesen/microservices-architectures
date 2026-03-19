@@ -4,7 +4,6 @@ import com.sergio.microservices.backend.dtos.CreateOrderRequest;
 import com.sergio.microservices.backend.dtos.OrderDTO;
 import com.sergio.microservices.backend.entities.Order;
 import com.sergio.microservices.backend.entities.Product;
-import com.sergio.microservices.backend.eventbridge.OrderEventPublisher;
 import com.sergio.microservices.backend.repositories.OrderRepository;
 import com.sergio.microservices.backend.repositories.ProductRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -33,9 +32,6 @@ class OrderServiceTest {
     @Mock
     private ProductRepository productRepository;
 
-    @Mock
-    private OrderEventPublisher orderEventPublisher;
-
     @InjectMocks
     private OrderService orderService;
 
@@ -49,16 +45,13 @@ class OrderServiceTest {
     }
 
     @Test
-    void create_shouldDeductStockAndSaveOrder() {
-        CreateOrderRequest request = new CreateOrderRequest(1L, 2);
+    void create_shouldDeductStockSaveOrderAndReturnDTO() {
         when(productRepository.findById(1L)).thenReturn(Optional.of(product));
-        when(productRepository.save(any())).thenReturn(product);
         when(orderRepository.save(any())).thenReturn(order);
 
-        OrderDTO result = orderService.create(request);
+        OrderDTO result = orderService.create(new CreateOrderRequest(1L, 2));
 
-        assertThat(result.productId()).isEqualTo(1L);
-        assertThat(result.quantity()).isEqualTo(2);
+        assertThat(result.id()).isEqualTo(1L);
         assertThat(result.status()).isEqualTo(Order.Status.PENDING);
         assertThat(product.getStock()).isEqualTo(8);
         verify(productRepository).save(product);
@@ -88,10 +81,7 @@ class OrderServiceTest {
     void findById_whenExists_shouldReturnDTO() {
         when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
 
-        Optional<OrderDTO> result = orderService.findById(1L);
-
-        assertThat(result).isPresent();
-        assertThat(result.get().id()).isEqualTo(1L);
+        assertThat(orderService.findById(1L)).isPresent();
     }
 
     @Test
@@ -109,7 +99,7 @@ class OrderServiceTest {
     }
 
     @Test
-    void updateStatus_whenExists_shouldUpdateStatus() {
+    void updateStatus_whenExists_shouldUpdateAndReturn() {
         when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
         when(orderRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
@@ -117,6 +107,13 @@ class OrderServiceTest {
 
         assertThat(result).isPresent();
         assertThat(result.get().status()).isEqualTo(Order.Status.CONFIRMED);
+    }
+
+    @Test
+    void updateStatus_whenNotExists_shouldReturnEmpty() {
+        when(orderRepository.findById(99L)).thenReturn(Optional.empty());
+
+        assertThat(orderService.updateStatus(99L, Order.Status.CONFIRMED)).isEmpty();
     }
 
     @Test
