@@ -175,6 +175,109 @@ curl -X POST http://localhost:8080/api/payments \
 | `PaymentControllerTest` | All endpoints — including 400 on invalid payment         |
 
 
+---
+
+## Episode 1 - Event-Driven Architecture with AWS EventBridge
+
+[Youtube video](https://youtu.be/PzzH-1y5yzE)
+
+This project demonstrates **choreography-based EDA** using AWS EventBridge and SQS. When an order is placed, the Order Service publishes an `OrderPlaced` event to EventBridge. The Payment Service reacts to that event independently — no direct HTTP call between services.
+
+```
+POST /api/orders
+      │
+      ▼
+ OrderService
+      │  saves order
+      │  publishes OrderPlacedEvent
+      ▼
+ EventBridge (orders-bus)
+      │
+      │  Rule: source="com.sergio.orderservice"
+      │         detail-type="OrderPlaced"
+      ▼
+ SQS (payment-events-queue)
+      │
+      ▼
+ PaymentSqsListener  (polls every 5s)
+      │  unwraps EventBridge envelope
+      ▼
+ PaymentEventConsumer
+      │  idempotency check
+      │  saves Payment record
+      └─ marks event as processed
+```
+
+### New packages
+
+| Package | Role |
+|---|---|
+| `events/` | Shared event contracts — `OrderPlacedEvent`, `EventBridgeEnvelope` |
+| `eventbridge/` | Producer — `EventBridgeConfig`, `OrderEventPublisher` |
+| `sqs/` | Consumer — `SqsConfig`, `PaymentSqsListener`, `PaymentEventConsumer`, `ProcessedEventRepository` |
+
+### Key concepts implemented
+
+**Choreography over orchestration** — `OrderService` publishes a fact (`OrderPlaced`) and moves on. It has zero knowledge of who consumes it. A new team can subscribe to the same event without touching the Order Service.
+
+**Fire-and-forget producer** — `OrderEventPublisher` calls `putEvents` and returns. It does not wait for payment to complete.
+
+**Tolerant reader** — `OrderPlacedEvent` is annotated with `@JsonIgnoreProperties(ignoreUnknown = true)`. Consumers do not fail when the producer adds new fields.
+
+**Idempotent consumer** — `PaymentEventConsumer` checks the EventBridge event `id` against `ProcessedEventRepository` before doing any work. Because EventBridge + SQS guarantees *at-least-once* delivery, the same event can arrive more than once. The idempotency check ensures the payment is only created once.
+
+**Acknowledgement on success only** — `PaymentSqsListener` calls `deleteMessage` only after `PaymentEventConsumer` succeeds. If processing throws, the message stays in SQS and is redelivered after the visibility timeout expires.
+
+### Local setup with LocalStack
+
+```bash
+# Start LocalStack
+docker run -p 4566:4566 localstack/localstack
+
+# Create the EventBridge custom bus
+awslocal events create-event-bus --name orders-bus
+
+# Create the SQS queue
+awslocal sqs create-queue --queue-name payment-events-queue
+
+# Get the queue ARN
+QUEUE_ARN=$(awslocal sqs get-queue-attributes \
+  --queue-url http://localhost:4566/000000000000/payment-events-queue \
+  --attribute-names QueueArn --query 'Attributes.QueueArn' --output text)
+
+# Create a rule that matches OrderPlaced events
+awslocal events put-rule \
+  --name OrderPlacedToPayment \
+  --event-bus-name orders-bus \
+  --event-pattern '{"source":["com.sergio.orderservice"],"detail-type":["OrderPlaced"]}' \
+  --state ENABLED
+
+# Route matching events to the SQS queue
+awslocal events put-targets \
+  --rule OrderPlacedToPayment \
+  --event-bus-name orders-bus \
+  --targets "[{\"Id\":\"PaymentQueue\",\"Arn\":\"$QUEUE_ARN\"}]"
+
+# Start the application
+./mvnw spring-boot:run
+```
+
+Then place an order — the payment is created automatically via the event:
+
+```bash
+curl -X POST http://localhost:8080/api/orders \
+  -H "Content-Type: application/json" \
+  -d '{"productId":1,"quantity":2}'
+```
+
+### Configuration (`application.properties`)
+
+| Property | Default | Description |
+|---|---|---|
+| `aws.endpoint-override` | `http://localhost:4566` | Set to blank for real AWS |
+| `aws.eventbridge.bus-name` | `orders-bus` | EventBridge custom bus name |
+| `aws.sqs.payment-queue-url` | LocalStack URL | SQS queue URL for the consumer |
+
 ## Author
 
 **Sergio Lema**

@@ -4,6 +4,7 @@ import com.sergio.microservices.backend.dtos.CreateOrderRequest;
 import com.sergio.microservices.backend.dtos.OrderDTO;
 import com.sergio.microservices.backend.entities.Order;
 import com.sergio.microservices.backend.entities.Product;
+import com.sergio.microservices.backend.eventbridge.OrderEventPublisher;
 import com.sergio.microservices.backend.repositories.OrderRepository;
 import com.sergio.microservices.backend.repositories.ProductRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -31,6 +32,9 @@ class OrderServiceTest {
 
     @Mock
     private ProductRepository productRepository;
+
+    @Mock
+    private OrderEventPublisher orderEventPublisher;
 
     @InjectMocks
     private OrderService orderService;
